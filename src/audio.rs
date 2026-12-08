@@ -47,6 +47,7 @@ impl BufferSize {
     }
 }
 
+#[derive(Debug)]
 pub enum Command {
     Load {
         code: String,
@@ -86,10 +87,48 @@ struct Shared {
     underruns: AtomicU64,
     buffer_frames: AtomicU32,
     output_error: Mutex<Option<String>>,
+    control_epoch: AtomicU64,
+    playback_epoch: AtomicU64,
+}
+
+#[derive(Debug)]
+struct Request {
+    command: Command,
+    epoch: u64,
+}
+
+struct CommandSender {
+    sender: Sender<Request>,
+    shared: Arc<Shared>,
+}
+
+impl CommandSender {
+    fn send(&self, command: Command) -> Result<(), mpsc::SendError<Request>> {
+        let epoch = if matches!(
+            command,
+            Command::Play(false) | Command::Load { .. } | Command::Shutdown
+        ) {
+            self.shared
+                .control_epoch
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1)
+        } else {
+            self.shared.control_epoch.load(Ordering::SeqCst)
+        };
+        self.sender.send(Request { command, epoch })
+    }
+}
+
+impl Shared {
+    fn audible(&self) -> bool {
+        self.playing.load(Ordering::Relaxed)
+            && self.playback_epoch.load(Ordering::SeqCst)
+                == self.control_epoch.load(Ordering::SeqCst)
+    }
 }
 
 pub struct Audio {
-    sender: Sender<Command>,
+    sender: CommandSender,
     pub snapshot: Arc<Mutex<Snapshot>>,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
@@ -114,7 +153,13 @@ impl Audio {
             underruns: AtomicU64::new(0),
             buffer_frames: AtomicU32::new(buffer.frames() as u32),
             output_error: Mutex::new(None),
+            control_epoch: AtomicU64::new(0),
+            playback_epoch: AtomicU64::new(0),
         });
+        let sender = CommandSender {
+            sender,
+            shared: shared.clone(),
+        };
         let state = snapshot.clone();
         let controls = shared.clone();
         let worker = thread::spawn(move || {
@@ -399,7 +444,7 @@ fn output_device(use_jack: bool, client_id: Option<&str>) -> Result<cpal::Device
 }
 
 fn run(
-    receiver: Receiver<Command>,
+    receiver: Receiver<Request>,
     snapshot: Arc<Mutex<Snapshot>>,
     shared: Arc<Shared>,
     memory_limit_mb: u32,
@@ -449,7 +494,7 @@ fn run(
 }
 
 fn run_renderer(
-    receiver: Receiver<Command>,
+    receiver: Receiver<Request>,
     snapshot: Arc<Mutex<Snapshot>>,
     shared: Arc<Shared>,
     mut producer: Producer<Frame>,
@@ -470,8 +515,8 @@ fn run_renderer(
         {
             return Err(error);
         }
-        while let Ok(command) = receiver.try_recv() {
-            match command {
+        while let Ok(request) = receiver.try_recv() {
+            match request.command {
                 Command::Shutdown => return Ok(()),
                 Command::Play(play) => {
                     requested_play = play && playback.is_some();
@@ -483,6 +528,9 @@ fn run_renderer(
                     shared
                         .playing
                         .store(requested_play && !priming, Ordering::Relaxed);
+                    if requested_play {
+                        shared.playback_epoch.store(request.epoch, Ordering::SeqCst);
+                    }
                     snapshot
                         .lock()
                         .expect("audio snapshot mutex poisoned")
@@ -539,6 +587,7 @@ fn run_renderer(
                             playback = Some(new_playback);
                             state.error = None;
                             state.playing = requested_play;
+                            shared.playback_epoch.store(request.epoch, Ordering::SeqCst);
                         }
                         Err(error) => {
                             log::error!("Compilation failed: {error}");
@@ -669,7 +718,7 @@ fn fill_output<T>(
 ) where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
-    let playing = shared.playing.load(Ordering::Relaxed);
+    let playing = shared.audible();
     let generation = shared.generation.load(Ordering::Relaxed);
     let volume = f32::from_bits(shared.volume.load(Ordering::Relaxed));
     let enabled = shared.dc_blocker.load(Ordering::Relaxed);
@@ -691,9 +740,7 @@ fn fill_output<T>(
         let mut frame = [0.0; 2];
         if playing {
             loop {
-                if shared.generation.load(Ordering::Relaxed) != generation
-                    || !shared.playing.load(Ordering::Relaxed)
-                {
+                if shared.generation.load(Ordering::Relaxed) != generation || !shared.audible() {
                     break;
                 }
                 match consumer.pop() {
@@ -745,7 +792,73 @@ mod tests {
             underruns: AtomicU64::new(0),
             buffer_frames: AtomicU32::new(BufferSize::default().frames() as u32),
             output_error: Mutex::new(None),
+            control_epoch: AtomicU64::new(0),
+            playback_epoch: AtomicU64::new(0),
         }
+    }
+
+    #[test]
+    fn pause_and_stop_silence_output_without_worker_acknowledgement() {
+        for command in [
+            Command::Play(false),
+            Command::Load {
+                code: "0".into(),
+                mode: Mode::Bytebeat,
+                rate: 8000.0,
+                play: false,
+                pre_render: None,
+            },
+            Command::Shutdown,
+        ] {
+            let shared = Arc::new(shared());
+            let (sender, receiver) = mpsc::channel();
+            let sender = CommandSender {
+                sender,
+                shared: shared.clone(),
+            };
+            let (mut producer, mut consumer) = RingBuffer::new(8);
+            producer.push(([0.8, -0.4], 1)).unwrap();
+            sender.send(command).unwrap();
+            let request = receiver.recv().unwrap();
+            assert_eq!(request.epoch, 1);
+            // A delayed render completion must not undo the GUI's silence request.
+            let mut priming = true;
+            finish_prefill(&shared, &mut priming, 2048, 2048);
+            let mut output = [1.0_f32; 2];
+            fill_output(
+                &mut output,
+                2,
+                &mut consumer,
+                &shared,
+                &mut DcBlocker::new(48000),
+            );
+            assert_eq!(output, [0.0; 2]);
+            assert_eq!(consumer.slots(), 1);
+            assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn stale_play_requests_cannot_override_newer_stop_requests() {
+        let shared = Arc::new(shared());
+        let (sender, receiver) = mpsc::channel();
+        let sender = CommandSender {
+            sender,
+            shared: shared.clone(),
+        };
+        sender.send(Command::Play(true)).unwrap();
+        sender.send(Command::Play(false)).unwrap();
+        let stale_play = receiver.recv().unwrap();
+        shared
+            .playback_epoch
+            .store(stale_play.epoch, Ordering::SeqCst);
+        shared.playing.store(true, Ordering::Relaxed);
+        assert!(!shared.audible());
+        let _stop = receiver.recv().unwrap();
+        sender.send(Command::Play(true)).unwrap();
+        let resume = receiver.recv().unwrap();
+        shared.playback_epoch.store(resume.epoch, Ordering::SeqCst);
+        assert!(shared.audible());
     }
 
     fn stateful_playback(code: &str, mode: Mode, rate: f64) -> Playback {
@@ -808,7 +921,7 @@ mod tests {
     }
 
     struct Renderer {
-        sender: Sender<Command>,
+        sender: CommandSender,
         snapshot: Arc<Mutex<Snapshot>>,
         shared: Arc<Shared>,
         consumer: Consumer<Frame>,
@@ -825,6 +938,10 @@ mod tests {
             }));
             let shared = Arc::new(shared());
             shared.playing.store(false, Ordering::Relaxed);
+            let sender = CommandSender {
+                sender,
+                shared: shared.clone(),
+            };
             let state = snapshot.clone();
             let controls = shared.clone();
             let worker =

@@ -138,8 +138,8 @@ impl Engine {
         if output_rate == 0 {
             return Err("Output sample rate must be positive.".into());
         }
-        *self.deadline.lock().expect("deadline mutex poisoned") =
-            Instant::now() + Duration::from_millis(100);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        *self.deadline.lock().expect("deadline mutex poisoned") = deadline;
         let result: Result<Vec<[f32; 2]>, String> = self.context.with(|ctx| {
             let function: Function = ctx
                 .globals()
@@ -148,6 +148,9 @@ impl Engine {
             let mut output = Vec::with_capacity(frames);
             for _ in 0..frames {
                 while !self.initialized || self.phase >= f64::from(output_rate) {
+                    if Instant::now() > deadline {
+                        return Err("Execution time limit exceeded; playback was paused.".into());
+                    }
                     if self.initialized {
                         self.phase -= f64::from(output_rate);
                     }
@@ -215,6 +218,10 @@ impl Engine {
                 }
                 output.push(self.held);
                 self.phase += self.rate;
+            }
+            // Short JavaScript calls may finish without invoking QuickJS's interrupt handler.
+            if Instant::now() > deadline {
+                return Err("Execution time limit exceeded; playback was paused.".into());
             }
             Ok(output)
         });
@@ -378,6 +385,22 @@ mod tests {
         let start = Instant::now();
         assert!(engine.render(1, 8_000).is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn enforces_deadline_when_short_calls_do_not_trigger_js_interrupts() {
+        let mut engine = Engine::new("0", Mode::Floatbeat, 8000.0, 32).unwrap();
+        engine.context.with(|ctx| {
+            let function = Function::new(ctx.clone(), || {
+                std::thread::sleep(Duration::from_millis(120));
+                0.0_f64
+            })
+            .unwrap();
+            ctx.globals().set("__bytebeat", function).unwrap();
+        });
+        let error = engine.render(1, 8000).unwrap_err();
+        assert!(error.contains("time limit exceeded"), "{error}");
+        assert!(error.contains("sample"), "{error}");
     }
 
     #[test]

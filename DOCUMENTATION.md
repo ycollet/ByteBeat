@@ -116,6 +116,11 @@ starts its time counter at zero, preserving whether playback was active.
 **Stop** creates a fresh program at zero and leaves playback paused.
 **Apply & play** compiles a fresh program and starts playback from zero.
 
+**Pause** and **Stop** silence output without waiting for the rendering thread.
+Program reset still waits for the current rendering operation to finish.
+For example, pressing **Stop** mutes queued audio while the worker handles an expensive expression.
+This cannot recover a frozen GUI, graphics driver, or audio driver.
+
 Without `--catalog`, the application first looks for `./data/catalog.json`,
 then `/usr/share/bytebeat/catalog.json` on Linux, then a previously downloaded
 user-cache catalog. If none exists, it downloads the upstream library in the
@@ -989,7 +994,7 @@ stop playback rather than being silently converted to audio.
 | Wrong stereo shape | Return exactly `[left, right]`, not a note list or a one-element array |
 | `... is not defined` | A missing initialization, misspelled variable, or unsupported host API |
 | Out of memory | The program exceeded the JavaScript heap limit; default 32 MiB, adjustable with `--memory-limit-mb` |
-| Interrupted | Initialization or a render block exceeded its 100 ms execution budget |
+| Interrupted / Execution time limit exceeded | Initialization or rendering exceeded its 100 ms execution budget |
 | Unsupported sample rate | The rate is non-finite or outside 1000 to 192000 Hz |
 | Wrong pitch | Check the rate and whether `t` is samples or seconds in the chosen mode |
 | Distorted Floatbeat | Reduce amplitude; finite output beyond `-1` to `1` clips |
