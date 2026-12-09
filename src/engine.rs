@@ -42,6 +42,7 @@ pub struct Engine {
     context: Context,
     _runtime: Runtime,
     deadline: Arc<Mutex<Instant>>,
+    render_budget: Duration,
     mode: Mode,
     rate: f64,
     sample: u64,
@@ -115,6 +116,7 @@ impl Engine {
             context,
             _runtime: runtime,
             deadline,
+            render_budget: Duration::from_millis(100),
             mode,
             rate,
             sample: 0,
@@ -134,11 +136,16 @@ impl Engine {
         self.thrown_texts
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_render_budget(&mut self, budget: Duration) {
+        self.render_budget = budget;
+    }
+
     pub fn render(&mut self, frames: usize, output_rate: u32) -> Result<Vec<[f32; 2]>, String> {
         if output_rate == 0 {
             return Err("Output sample rate must be positive.".into());
         }
-        let deadline = Instant::now() + Duration::from_millis(100);
+        let deadline = Instant::now() + self.render_budget;
         *self.deadline.lock().expect("deadline mutex poisoned") = deadline;
         let result: Result<Vec<[f32; 2]>, String> = self.context.with(|ctx| {
             let function: Function = ctx

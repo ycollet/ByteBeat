@@ -862,8 +862,11 @@ mod tests {
     }
 
     fn stateful_playback(code: &str, mode: Mode, rate: f64) -> Playback {
+        let mut engine = Engine::new(code, mode, rate, 32).unwrap();
+        // Correctness checks must tolerate scheduling delays on shared test runners.
+        engine.set_test_render_budget(Duration::from_secs(5));
         Playback {
-            engine: Engine::new(code, mode, rate, 32).unwrap(),
+            engine,
             prepared: Some(PreparedAudio::new(1, 11025).unwrap()),
         }
     }
@@ -892,7 +895,8 @@ mod tests {
                 actual.extend(playback.next_block(11025).unwrap().frames);
             }
             let mut reference = Engine::new(code, mode, rate, 32).unwrap();
-            // Match playback's render budget: each call handles at most BLOCK frames.
+            reference.set_test_render_budget(Duration::from_secs(5));
+            // Match playback's block size without imposing its real-time deadline.
             for block in actual.chunks(BLOCK) {
                 assert_eq!(block, reference.render(block.len(), 11025).unwrap());
             }
@@ -915,6 +919,7 @@ mod tests {
             actual.extend(playback.next_block(11025).unwrap().frames);
         }
         let mut reference = Engine::new(code, Mode::Floatbeat, 11025.0, 32).unwrap();
+        reference.set_test_render_budget(Duration::from_secs(5));
         for block in actual.chunks(BLOCK) {
             assert_eq!(block, reference.render(block.len(), 11025).unwrap());
         }
